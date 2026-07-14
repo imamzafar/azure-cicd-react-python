@@ -1,0 +1,130 @@
+# Azure CI/CD — React frontend + Python backend → Azure Web Apps
+# Companion file for the Data Depth video "Azure CI/CD Pipeline: React + Python (Full Setup)"
+# Repo layout: /frontend (React app) · /backend (Python app with requirements.txt)
+
+trigger:
+  branches:
+    include: [ main ]
+  paths:
+    include: [ frontend/*, backend/*, azure-pipelines.yml ]
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  serviceConnection: 'sc-myapp-prod'      # your ARM service connection (workload identity federation)
+  frontendAppName: 'myapp-web'            # Azure Web App (Node 20 runtime)
+  backendAppName: 'myapp-api'             # Azure Web App (Linux, Python 3.12)
+
+stages:
+# ─────────────────────────── BUILD ───────────────────────────
+- stage: Build
+  jobs:
+  - job: Frontend
+    steps:
+    - task: NodeTool@0
+      inputs:
+        versionSpec: '20.x'
+    - task: Cache@2
+      inputs:
+        key: 'npm | "$(Agent.OS)" | frontend/package-lock.json'
+        path: 'frontend/node_modules'
+      displayName: 'Cache node_modules'
+    - script: |
+        cd frontend
+        npm ci
+        npm run test -- --watchAll=false
+        npm run build
+      displayName: 'Install, test, build React'
+    - task: ArchiveFiles@2
+      inputs:
+        rootFolderOrFile: 'frontend/build'
+        includeRootFolder: false
+        archiveType: 'zip'
+        archiveFile: '$(Build.ArtifactStagingDirectory)/frontend.zip'
+    - publish: '$(Build.ArtifactStagingDirectory)/frontend.zip'
+      artifact: frontend
+
+  - job: Backend
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12'
+    - script: |
+        cd backend
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pytest --junitxml=results.xml
+      displayName: 'Install deps + run tests'
+    - task: PublishTestResults@2
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFiles: 'backend/results.xml'
+        testRunTitle: 'Backend tests'
+    - task: ArchiveFiles@2
+      inputs:
+        rootFolderOrFile: 'backend'
+        includeRootFolder: false
+        archiveType: 'zip'
+        archiveFile: '$(Build.ArtifactStagingDirectory)/backend.zip'
+    - publish: '$(Build.ArtifactStagingDirectory)/backend.zip'
+      artifact: backend
+
+# ─────────────────────────── DEPLOY ───────────────────────────
+- stage: Deploy
+  dependsOn: Build
+  jobs:
+  - deployment: DeployBackend
+    environment: 'production'    # add an Approval check on this environment in ADO → Environments
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebApp@1
+            inputs:
+              azureSubscription: '$(serviceConnection)'
+              appType: 'webAppLinux'
+              appName: '$(backendAppName)'
+              deployToSlotOrASE: true
+              resourceGroupName: 'myapp-rg'
+              slotName: 'staging'
+              package: '$(Pipeline.Workspace)/backend/backend.zip'
+              startUpCommand: 'gunicorn --bind=0.0.0.0 --timeout 600 app:app'
+          # zero-downtime swap: staging → production
+          - task: AzureAppServiceManage@0
+            inputs:
+              azureSubscription: '$(serviceConnection)'
+              action: 'Swap Slots'
+              webAppName: '$(backendAppName)'
+              resourceGroupName: 'myapp-rg'
+              sourceSlot: 'staging'
+
+  - deployment: DeployFrontend
+    environment: 'production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebApp@1
+            inputs:
+              azureSubscription: '$(serviceConnection)'
+              appType: 'webAppLinux'
+              appName: '$(frontendAppName)'
+              deployToSlotOrASE: true
+              resourceGroupName: 'myapp-rg'
+              slotName: 'staging'
+              package: '$(Pipeline.Workspace)/frontend/frontend.zip'
+          - task: AzureAppServiceManage@0
+            inputs:
+              azureSubscription: '$(serviceConnection)'
+              action: 'Swap Slots'
+              webAppName: '$(frontendAppName)'
+              resourceGroupName: 'myapp-rg'
+              sourceSlot: 'staging'
+
+# Notes (from the video):
+# • Secrets: Pipelines → Library → Variable Group (link to Azure Key Vault) — never in YAML.
+# • App settings (DB strings etc.) live on the Web App, not in the repo.
+# • If deploys "succeed" but the app 502s: check the startup command (gunicorn module:app).
+# • If Oryx tries to rebuild your zip: set app setting SCM_DO_BUILD_DURING_DEPLOYMENT=false.
+# • Add a separate PR-validation pipeline (build+test only) + branch policy on main.
